@@ -1106,6 +1106,32 @@ h1 {
 }
 
 @media (max-width: 640px) {
+	.topbar-inner {
+		gap: 0.5rem;
+	}
+
+	.brand {
+		white-space: nowrap;
+	}
+
+	.nav-link {
+		display: none;
+	}
+
+	.nav-cta {
+		white-space: nowrap;
+		padding: 0.45rem 0.9rem;
+	}
+
+	.cta-kbd {
+		display: none;
+	}
+
+	.tool-btn,
+	.build-btn {
+		min-height: 40px;
+	}
+
 	.viewport-switcher,
 	.preview-build-meta {
 		display: none;
@@ -1117,6 +1143,12 @@ h1 {
 
 	.human-strip {
 		padding: 1.25rem;
+	}
+}
+
+@media (hover: none) {
+	.cta-kbd {
+		display: none;
 	}
 }
 
