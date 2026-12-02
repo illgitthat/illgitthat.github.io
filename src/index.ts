@@ -1,19 +1,34 @@
 import {
+  APP_SHELL_CSP,
+  CREATIVE_DIRECTIONS,
+  DEFAULT_MODEL_PROFILE,
+  EPHEMERAL_SITE_TTL_SECONDS,
   GENERATED_SITE_CSP,
   GALLERY_INDEX_KEY,
+  BUILD_MAX_TOKENS,
   MAX_GALLERY_SIZE,
-  MODELS,
+  MODEL_PROFILES,
   RATE_LIMIT_CONFIG,
   SCREENSHOT_PREFIX,
   SCREENSHOT_PROPAGATION_DELAY_MS,
   SITE_TTL_SECONDS,
+  SURPRISE_DOMAINS,
   SYSTEM_PROMPTS,
-} from './constants';
+  type ModelProfileKey,
+} from './constants.ts';
+import { callCerebras, streamCerebras } from './cerebras.ts';
+import { evaluateGalleryDecision, isGalleryWorthy } from './decision.ts';
+import { detectBuildStage, escapeHtml, normalizeHtml, parseHtmlResponse } from './html.ts';
+
+export { isGalleryWorthy };
 
 interface Env {
   ASSETS: Fetcher;
   ENVIRONMENT: string;
   CEREBRAS_API_KEY: string;
+  AZURE_FOUNDRY_ENDPOINT?: string;
+  AZURE_FOUNDRY_API_KEY?: string;
+  DECISION_MODEL?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_API_TOKEN?: string;
   SITES: KVNamespace;
@@ -26,25 +41,41 @@ interface GalleryEntry {
   prompt: string;
   createdAt: number;
   screenshotUrl?: string;
+  modelUsed?: string;
 }
 
-function isAllowedOrigin(origin: string): boolean {
+export function resolveModelProfile(requested?: unknown): ModelProfileKey {
+  if (requested === 'fast' || requested === 'craft') {
+    return requested;
+  }
+  return DEFAULT_MODEL_PROFILE;
+}
+
+function normalizePromptKey(prompt: string): string {
+  return prompt.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120);
+}
+
+export function isAllowedOrigin(origin: string, allowLocalhost = true): boolean {
   if (!origin) return true;
-  const isLocalDev = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
-  // Match *.adamcbloom.com (with or without subdomain, http or https)
-  const isAllowedDomain = /^https?:\/\/(.*\.)?adamcbloom\.com$/.test(origin);
-  return isLocalDev || isAllowedDomain;
+  if (allowLocalhost && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    return true;
+  }
+  return /^https:\/\/([a-z0-9-]+\.)?adamcbloom\.com$/.test(origin);
 }
 
-function getCorsHeaders(request: Request): Record<string, string> {
+function isLocalDevRequest(request: Request, env?: Env): boolean {
+  const host = new URL(request.url).hostname;
+  return env?.ENVIRONMENT !== 'production' || host === 'localhost' || host === '127.0.0.1';
+}
+
+function getCorsHeaders(request: Request, allowLocalhost = true): Record<string, string> {
   const origin = request.headers.get('Origin') || '';
 
-  if (origin && isAllowedOrigin(origin)) {
+  if (origin && isAllowedOrigin(origin, allowLocalhost)) {
     return {
       'Access-Control-Allow-Origin': origin,
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type',
-      'Access-Control-Allow-Credentials': 'true',
       'Vary': 'Origin',
     };
   }
@@ -198,8 +229,9 @@ export default {
     const url = new URL(request.url);
     const origin = request.headers.get('Origin') || '';
     const isApiRequest = url.pathname.startsWith('/api/');
+    const allowLocal = isLocalDevRequest(request, env);
 
-    if (origin && !isAllowedOrigin(origin) && (isApiRequest || request.method === 'OPTIONS')) {
+    if (origin && !isAllowedOrigin(origin, allowLocal) && (isApiRequest || request.method === 'OPTIONS')) {
       return new Response('Forbidden', {
         status: 403,
         headers: getSecurityHeaders(),
@@ -207,7 +239,7 @@ export default {
     }
 
     if (request.method === 'OPTIONS') {
-      return new Response(null, { headers: { ...getCorsHeaders(request), ...getSecurityHeaders() } });
+      return new Response(null, { headers: { ...getCorsHeaders(request, allowLocal), ...getSecurityHeaders() } });
     }
 
     // Serve stored sites at /site/:id
@@ -216,7 +248,7 @@ export default {
       return handleSiteView(siteMatch[1], env);
     }
 
-    const screenshotMatch = url.pathname.match(/^\/screenshot\/([a-zA-Z0-9\-_.]+)$/);
+    const screenshotMatch = url.pathname.match(/^\/screenshot\/([a-zA-Z0-9]+\.png)$/);
     if (screenshotMatch) {
       return handleScreenshotView(screenshotMatch[1], env);
     }
@@ -225,7 +257,19 @@ export default {
       return handleApi(request, env, url, ctx);
     }
 
-    return env.ASSETS.fetch(request);
+    const assetResponse = await env.ASSETS.fetch(request);
+    const headers = new Headers(assetResponse.headers);
+    Object.entries(getSecurityHeaders()).forEach(([k, v]) => headers.set(k, v));
+    const contentType = headers.get('Content-Type') || '';
+    if (contentType.includes('text/html') && (url.pathname === '/' || url.pathname === '/index.html')) {
+      headers.set('Content-Security-Policy', APP_SHELL_CSP);
+      headers.set('X-Frame-Options', 'DENY');
+    }
+    return new Response(assetResponse.body, {
+      status: assetResponse.status,
+      statusText: assetResponse.statusText,
+      headers,
+    });
   },
 };
 
@@ -236,7 +280,7 @@ async function handleApi(
   ctx: ExecutionContext
 ): Promise<Response> {
   if (url.pathname === '/api/health') {
-    return jsonResponseWithCors(request, { status: 'ok' });
+    return jsonResponseWithCors(request, { status: 'ok', models: MODEL_PROFILES });
   }
 
   if (url.pathname === '/api/build' && request.method === 'POST') {
@@ -263,30 +307,41 @@ async function handleApi(
   return jsonResponseWithCors(request, { error: 'Not found' }, 404);
 }
 
+function classifyAiError(errorMessage: string): string {
+  const lower = errorMessage.toLowerCase();
+  if (errorMessage.includes('429') || lower.includes('rate')) {
+    return 'The builder is busy right now. Please try again in a moment.';
+  }
+  if (errorMessage.includes('503') || errorMessage.includes('502') || errorMessage.includes('504') || lower.includes('busy')) {
+    return 'The AI service is temporarily unavailable. Please try again shortly.';
+  }
+  return 'AI service error. Please try again.';
+}
+
 async function handleBuild(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  // Rate limiting check
   const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
   const rateLimit = await checkRateLimit(env, clientIp);
   const rateLimitHeaders = getRateLimitHeaders(rateLimit);
 
   if (!rateLimit.allowed) {
+    const retryAfter = Math.max(1, rateLimit.resetAt - Math.floor(Date.now() / 1000));
     return jsonResponseWithCors(
       request,
       {
         error: 'Rate limit exceeded. Please wait before making more requests.',
-        retryAfter: rateLimit.resetAt - Math.floor(Date.now() / 1000)
+        retryAfter,
       },
       429,
       {
-        'Retry-After': String(rateLimit.resetAt - Math.floor(Date.now() / 1000)),
+        'Retry-After': String(retryAfter),
         ...rateLimitHeaders,
       }
     );
   }
 
-  let body: { prompt?: string };
+  let body: { prompt?: string; model?: string };
   try {
-    body = (await request.json()) as { prompt?: string };
+    body = (await request.json()) as { prompt?: string; model?: string };
   } catch {
     return jsonResponseWithCors(request, { error: 'Invalid JSON body' }, 400, rateLimitHeaders);
   }
@@ -300,40 +355,30 @@ async function handleBuild(request: Request, env: Env, ctx: ExecutionContext): P
     return jsonResponseWithCors(request, { error: 'Prompt too long' }, 400, rateLimitHeaders);
   }
 
+  const profile = resolveModelProfile(body.model);
   const messages = [
-    { role: 'system', content: SYSTEM_PROMPTS.BUILD },
-    {
-      role: 'user',
-      content: `Brief: ${prompt}\n\nProduce the final HTML document now.`,
-    },
+    { role: 'system' as const, content: SYSTEM_PROMPTS.BUILD },
+    { role: 'user' as const, content: buildUserMessage(prompt) },
   ];
 
   let html = '';
+  let modelUsed = '';
+  let durationMs = 0;
+
   try {
-    logger.info('Build', 'Starting generation', { promptPreview: prompt.slice(0, 100) });
-    const jsonText = await callCerebras(env, messages, {
-      model: MODELS.BUILD,
-      maxTokens: 16000,
+    logger.info('Build', 'Starting generation', { profile, promptPreview: prompt.slice(0, 100) });
+    const result = await callCerebras(env.CEREBRAS_API_KEY, messages, {
+      profile,
+      maxTokens: BUILD_MAX_TOKENS,
     });
-    const parsed = parseHtmlResponse(jsonText);
-    html = parsed;
-    logger.info('Build', 'Generated HTML', { length: html.length });
+    html = parseHtmlResponse(result.content);
+    modelUsed = result.modelUsed;
+    durationMs = result.durationMs;
+    logger.info('Build', 'Generated HTML', { length: html.length, modelUsed, durationMs });
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
     logger.error('Build', 'Generation failed', { error: errorMessage });
-
-    // Detect rate limiting or server overload
-    const isRateLimit = errorMessage.includes('429') || errorMessage.toLowerCase().includes('rate');
-    const isServerBusy = errorMessage.includes('503') || errorMessage.includes('502') || errorMessage.toLowerCase().includes('busy');
-
-    let userMessage = 'AI service error';
-    if (isRateLimit) {
-      userMessage = 'The builder is busy. Please try again in a moment.';
-    } else if (isServerBusy) {
-      userMessage = 'The AI service is temporarily unavailable. Please try again shortly.';
-    }
-
-    return jsonResponseWithCors(request, { error: userMessage }, 502, rateLimitHeaders);
+    return jsonResponseWithCors(request, { error: classifyAiError(errorMessage) }, 502, rateLimitHeaders);
   }
 
   html = html.trim();
@@ -345,65 +390,85 @@ async function handleBuild(request: Request, env: Env, ctx: ExecutionContext): P
 
   const normalizedHtml = normalizeHtml(html);
 
-  // Store in KV with 24h TTL and return shareable URL
   const siteId = generateSiteId();
+  const decision = await evaluateGalleryDecision(env, prompt, normalizedHtml);
+  const galleryEligible = decision.approved;
+  logger.info('GalleryGate', 'Evaluated build', {
+    siteId,
+    approved: decision.approved,
+    source: decision.source,
+    notSpamScore: decision.notSpamScore,
+    latencyMs: decision.latencyMs,
+    reason: decision.reason,
+  });
   try {
-    await env.SITES.put(siteId, normalizedHtml, { expirationTtl: SITE_TTL_SECONDS });
+    // Gallery-worthy sites persist until evicted by rolling delete; ephemeral ones expire in 24h
+    const sitePutOptions = galleryEligible ? undefined : { expirationTtl: EPHEMERAL_SITE_TTL_SECONDS };
+    await Promise.all([
+      env.SITES.put(siteId, normalizedHtml, sitePutOptions),
+      env.SITES.put(`prompt:${siteId}`, prompt, { expirationTtl: SITE_TTL_SECONDS * 7 }),
+    ]);
 
-    // Store prompt separately for regeneration on expiry (store longer than site)
-    await env.SITES.put(`prompt:${siteId}`, prompt, { expirationTtl: SITE_TTL_SECONDS * 7 }); // 7 days
-
-    // Add to gallery index
-    await addToGalleryIndex(env, {
-      siteId,
-      prompt,
-      createdAt: Date.now()
-    });
+    if (galleryEligible) {
+      await addToGalleryIndex(env, {
+        siteId,
+        prompt,
+        createdAt: Date.now(),
+        modelUsed,
+      });
+    }
   } catch {
-    // KV storage failed, still return the HTML but without share URL
-    return jsonResponseWithCors(request, { html: normalizedHtml }, 200, rateLimitHeaders);
+    return jsonResponseWithCors(request, { html: normalizedHtml, modelUsed, durationMs }, 200, rateLimitHeaders);
   }
 
   const shareUrl = `/site/${siteId}`;
-  const origin = new URL(request.url).origin;
-  ctx.waitUntil(
-    generateScreenshotAndStore({
-      env,
-      siteId,
-      origin,
-    })
+  if (galleryEligible) {
+    const origin = new URL(request.url).origin;
+    ctx.waitUntil(
+      generateScreenshotAndStore({
+        env,
+        siteId,
+        origin,
+        html: normalizedHtml,
+      })
+    );
+  }
+  return jsonResponseWithCors(
+    request,
+    { html: normalizedHtml, shareUrl, siteId, modelUsed, durationMs, galleryEligible },
+    200,
+    rateLimitHeaders
   );
-  return jsonResponseWithCors(request, { html: normalizedHtml, shareUrl, siteId }, 200, rateLimitHeaders);
 }
 
 /**
- * Stream-based build endpoint using Server-Sent Events
- * Provides real-time progress updates during site generation
+ * True SSE stream-based build endpoint.
+ * Streams live tokens and detected build stages directly from Cerebras.
  */
 async function handleBuildStream(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  // Rate limiting check
   const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
   const rateLimit = await checkRateLimit(env, clientIp);
   const rateLimitHeaders = getRateLimitHeaders(rateLimit);
 
   if (!rateLimit.allowed) {
+    const retryAfter = Math.max(1, rateLimit.resetAt - Math.floor(Date.now() / 1000));
     return jsonResponseWithCors(
       request,
       {
         error: 'Rate limit exceeded. Please wait before making more requests.',
-        retryAfter: rateLimit.resetAt - Math.floor(Date.now() / 1000)
+        retryAfter,
       },
       429,
       {
-        'Retry-After': String(rateLimit.resetAt - Math.floor(Date.now() / 1000)),
+        'Retry-After': String(retryAfter),
         ...rateLimitHeaders,
       }
     );
   }
 
-  let body: { prompt?: string };
+  let body: { prompt?: string; model?: string };
   try {
-    body = (await request.json()) as { prompt?: string };
+    body = (await request.json()) as { prompt?: string; model?: string };
   } catch {
     return jsonResponseWithCors(request, { error: 'Invalid JSON body' }, 400, rateLimitHeaders);
   }
@@ -417,57 +482,90 @@ async function handleBuildStream(request: Request, env: Env, ctx: ExecutionConte
     return jsonResponseWithCors(request, { error: 'Prompt too long' }, 400, rateLimitHeaders);
   }
 
-  // Create a TransformStream for SSE
+  const profile = resolveModelProfile(body.model);
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter();
   const encoder = new TextEncoder();
+  let streamClosed = false;
 
-  // Helper to send SSE events
   const sendEvent = async (event: string, data: unknown) => {
+    if (streamClosed) return;
     const message = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    await writer.write(encoder.encode(message));
+    try {
+      await writer.write(encoder.encode(message));
+    } catch {
+      streamClosed = true;
+      throw new Error('Client disconnected');
+    }
   };
 
-  // Start the generation process in the background
   ctx.waitUntil((async () => {
     try {
-      // Send initial progress
       await sendEvent('progress', {
-        stage: 'started',
-        message: 'Starting generation...',
-        estimatedTime: 15 // seconds
+        stage: 'connecting',
+        message: 'Connecting to Cerebras...',
+        progress: 6,
       });
 
       const messages = [
-        { role: 'system', content: SYSTEM_PROMPTS.BUILD },
-        { role: 'user', content: `Brief: ${prompt}\n\nProduce the final HTML document now.` },
+        { role: 'system' as const, content: SYSTEM_PROMPTS.BUILD },
+        { role: 'user' as const, content: buildUserMessage(prompt) },
       ];
 
-      await sendEvent('progress', {
-        stage: 'generating',
-        message: 'AI is generating your site...',
-        progress: 20
-      });
+      logger.info('BuildStream', 'Starting streaming generation', { profile, promptPreview: prompt.slice(0, 100) });
 
-      logger.info('BuildStream', 'Starting generation', { promptPreview: prompt.slice(0, 100) });
+      let pendingDelta = '';
+      let lastFlushAt = 0;
 
-      const jsonText = await callCerebras(env, messages, {
-        model: MODELS.BUILD,
-        maxTokens: 16000,
-      });
+      const flushChunk = async (accumulated: string, force = false) => {
+        const now = Date.now();
+        if (!force && pendingDelta.length < 180 && now - lastFlushAt < 85) {
+          return;
+        }
+        if (!pendingDelta) return;
 
-      await sendEvent('progress', {
-        stage: 'processing',
-        message: 'Processing generated content...',
-        progress: 70
-      });
+        const delta = pendingDelta;
+        pendingDelta = '';
+        lastFlushAt = now;
 
-      const parsed = parseHtmlResponse(jsonText);
-      let html = parsed.trim();
+        const stageInfo = detectBuildStage(accumulated);
+        await sendEvent('chunk', {
+          delta,
+          bytes: accumulated.length,
+          stage: stageInfo.stage,
+          message: stageInfo.message,
+          progress: stageInfo.progress,
+        });
+      };
+
+      const result = await streamCerebras(
+        env.CEREBRAS_API_KEY,
+        messages,
+        {
+          profile,
+          maxTokens: BUILD_MAX_TOKENS,
+          signal: request.signal,
+        },
+        async ({ modelUsed, profileUsed }) => {
+          await sendEvent('start', {
+            modelUsed,
+            modelLabel: MODEL_PROFILES[profileUsed].label,
+            profileUsed,
+          });
+        },
+        async (delta, accumulated) => {
+          pendingDelta += delta;
+          await flushChunk(accumulated, false);
+        }
+      );
+
+      await flushChunk(result.content, true);
+
+      const parsed = parseHtmlResponse(result.content);
+      const html = parsed.trim();
 
       if (!html) {
         await sendEvent('error', { error: 'Empty response from AI. Please try again.' });
-        await writer.close();
         return;
       }
 
@@ -475,66 +573,83 @@ async function handleBuildStream(request: Request, env: Env, ctx: ExecutionConte
 
       await sendEvent('progress', {
         stage: 'storing',
-        message: 'Storing your site...',
-        progress: 85
+        message: 'Publishing live preview...',
+        progress: 96,
       });
 
-      // Store in KV
       const siteId = generateSiteId();
-      await env.SITES.put(siteId, normalizedHtml, { expirationTtl: SITE_TTL_SECONDS });
-      await env.SITES.put(`prompt:${siteId}`, prompt, { expirationTtl: SITE_TTL_SECONDS * 7 });
-
-      await addToGalleryIndex(env, {
+      const decision = await evaluateGalleryDecision(env, prompt, normalizedHtml);
+      const galleryEligible = decision.approved;
+      logger.info('GalleryGate', 'Evaluated streamed build', {
         siteId,
-        prompt,
-        createdAt: Date.now()
+        approved: decision.approved,
+        source: decision.source,
+        notSpamScore: decision.notSpamScore,
+        latencyMs: decision.latencyMs,
+        reason: decision.reason,
       });
+      let shareUrl: string | undefined;
 
-      const shareUrl = `/site/${siteId}`;
-      const origin = new URL(request.url).origin;
+      try {
+        const sitePutOptions = galleryEligible ? undefined : { expirationTtl: EPHEMERAL_SITE_TTL_SECONDS };
+        await Promise.all([
+          env.SITES.put(siteId, normalizedHtml, sitePutOptions),
+          env.SITES.put(`prompt:${siteId}`, prompt, { expirationTtl: SITE_TTL_SECONDS * 7 }),
+        ]);
 
-      // Start screenshot generation in background
-      ctx.waitUntil(generateScreenshotAndStore({ env, siteId, origin }));
+        if (galleryEligible) {
+          await addToGalleryIndex(env, {
+            siteId,
+            prompt,
+            createdAt: Date.now(),
+            modelUsed: result.modelUsed,
+          });
+        }
 
-      await sendEvent('progress', {
-        stage: 'complete',
-        message: 'Site ready!',
-        progress: 100
-      });
+        shareUrl = `/site/${siteId}`;
+        if (galleryEligible) {
+          const origin = new URL(request.url).origin;
+          ctx.waitUntil(generateScreenshotAndStore({ env, siteId, origin, html: normalizedHtml }));
+        }
+      } catch (storageError) {
+        logger.warn('BuildStream', 'KV storage failed, returning HTML without share link', {
+          error: storageError instanceof Error ? storageError.message : 'Unknown',
+        });
+      }
 
-      // Send final result
       await sendEvent('complete', {
         html: normalizedHtml,
         shareUrl,
-        siteId
+        siteId: shareUrl ? siteId : undefined,
+        galleryEligible,
+        modelUsed: result.modelUsed,
+        modelLabel: MODEL_PROFILES[result.profileUsed].label,
+        durationMs: result.durationMs,
       });
-
     } catch (error) {
+      if (streamClosed || request.signal.aborted) {
+        logger.info('BuildStream', 'Client disconnected mid-stream');
+        return;
+      }
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       logger.error('BuildStream', 'Generation failed', { error: errorMessage });
-
-      const isRateLimit = errorMessage.includes('429') || errorMessage.toLowerCase().includes('rate');
-      const isServerBusy = errorMessage.includes('503') || errorMessage.includes('502');
-
-      let userMessage = 'AI service error';
-      if (isRateLimit) {
-        userMessage = 'The builder is busy. Please try again in a moment.';
-      } else if (isServerBusy) {
-        userMessage = 'The AI service is temporarily unavailable. Please try again shortly.';
+      try {
+        await sendEvent('error', { error: classifyAiError(errorMessage) });
+      } catch {
+        // Stream already closed
       }
-
-      await sendEvent('error', { error: userMessage });
     } finally {
-      await writer.close();
+      if (!streamClosed) {
+        await writer.close().catch(() => {});
+      }
     }
   })());
 
-  // Return the SSE response immediately
   return new Response(readable, {
     headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
       ...getCorsHeaders(request),
       ...getSecurityHeaders(),
       ...rateLimitHeaders,
@@ -543,43 +658,67 @@ async function handleBuildStream(request: Request, env: Env, ctx: ExecutionConte
 }
 
 async function handleSurprise(request: Request, env: Env): Promise<Response> {
-  // Rate limiting check (shares limit with build)
   const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
   const rateLimit = await checkRateLimit(env, clientIp);
   const rateLimitHeaders = getRateLimitHeaders(rateLimit);
 
   if (!rateLimit.allowed) {
+    const retryAfter = Math.max(1, rateLimit.resetAt - Math.floor(Date.now() / 1000));
     return jsonResponseWithCors(
       request,
       {
         error: 'Rate limit exceeded. Please wait before making more requests.',
-        retryAfter: rateLimit.resetAt - Math.floor(Date.now() / 1000)
+        retryAfter,
       },
       429,
       {
-        'Retry-After': String(rateLimit.resetAt - Math.floor(Date.now() / 1000)),
+        'Retry-After': String(retryAfter),
         ...rateLimitHeaders,
       }
     );
   }
 
   const messages = [
-    { role: 'system', content: SYSTEM_PROMPTS.SURPRISE },
-    { role: 'user', content: 'Generate a fresh, creative website idea for me to build right now.' },
+    { role: 'system' as const, content: SYSTEM_PROMPTS.SURPRISE },
+    {
+      role: 'user' as const,
+      content: `Generate a fresh, surprising website idea for me to build right now. Draw inspiration from this domain: ${pickSurpriseDomain()}.`,
+    },
   ];
 
   try {
-    const idea = await callCerebras(env, messages, {
-      model: MODELS.SURPRISE,
-      maxTokens: 400,
-      temperature: 1.2,
+    const result = await callCerebras(env.CEREBRAS_API_KEY, messages, {
+      profile: 'fast',
+      // Reasoning tokens share the completion budget, so keep effort low and leave headroom.
+      maxTokens: 1200,
+      reasoningEffort: 'low',
+      temperature: 1.1,
     });
-    return jsonResponseWithCors(request, { idea: idea.trim() }, 200, rateLimitHeaders);
+    return jsonResponseWithCors(
+      request,
+      { idea: result.content.trim(), modelUsed: result.modelUsed },
+      200,
+      rateLimitHeaders
+    );
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
     logger.error('Surprise', 'Generation failed', { error: errorMessage });
     return jsonResponseWithCors(request, { error: 'Could not generate idea. Try again!' }, 502, rateLimitHeaders);
   }
+}
+
+function pickSurpriseDomain(): string {
+  return SURPRISE_DOMAINS[Math.floor(Math.random() * SURPRISE_DOMAINS.length)];
+}
+
+export function pickCreativeDirection(): string {
+  const bytes = new Uint32Array(1);
+  crypto.getRandomValues(bytes);
+  return CREATIVE_DIRECTIONS[bytes[0] % CREATIVE_DIRECTIONS.length];
+}
+
+export function buildUserMessage(prompt: string, direction = pickCreativeDirection()): string {
+  return `Client brief:\n---\n${prompt}\n---\n\nCreative direction seed (adapt boldly unless the client brief explicitly specifies a different palette or mood — NEVER fall back to generic beige + italic serif):\n${direction}\n\nChoose the right archetype for this brief, draw its centerpiece visual for real in SVG/Canvas, wire every interaction with addEventListener, and output the complete, finished HTML document now.`;
 }
 
 async function handleSiteView(siteId: string, env: Env): Promise<Response> {
@@ -590,85 +729,126 @@ async function handleSiteView(siteId: string, env: Env): Promise<Response> {
     const encodedPrompt = storedPrompt ? encodeURIComponent(storedPrompt) : '';
 
     const expiredHtml = `<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <title>Site Expired</title>
+  <title>Site expired — Adam Bloom</title>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f3ec">
   <style>
+    :root {
+      --bg: #f6f3ec;
+      --surface: #fbf9f4;
+      --ink: #171614;
+      --muted: #5e5a52;
+      --border: #dcd6ca;
+      --accent: #171614;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      font-family: system-ui, -apple-system, sans-serif;
-      background: #0b0d24;
-      color: #e5e7eb;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
       display: flex;
       align-items: center;
       justify-content: center;
       min-height: 100vh;
-      margin: 0;
-      text-align: center;
+      padding: clamp(1.25rem, 4vw, 3rem);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
     }
-    .container {
-      max-width: 450px;
-      padding: 2rem;
+    main { max-width: 34rem; width: 100%; }
+    .eyebrow {
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 0.72rem;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--muted);
+      padding-bottom: 1rem;
+      margin-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
     }
     h1 {
-      margin-bottom: 1rem;
-      font-size: 1.5rem;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-weight: 400;
+      font-size: clamp(2.2rem, 6vw, 3.2rem);
+      line-height: 1.05;
+      letter-spacing: -0.02em;
+      margin-bottom: 0.9rem;
     }
-    p {
-      margin-bottom: 1rem;
-      opacity: 0.8;
-    }
+    p { color: var(--muted); font-size: 1rem; }
     .prompt-preview {
-      background: rgba(255,255,255,0.1);
-      padding: 1rem;
-      border-radius: 8px;
-      margin: 1.5rem 0;
-      font-size: 0.9rem;
-      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1.1rem 1.25rem;
+      margin: 1.75rem 0;
+      font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      font-size: 1.05rem;
+      font-style: italic;
+      color: var(--ink);
+      line-height: 1.5;
     }
     .prompt-preview strong {
       display: block;
       margin-bottom: 0.5rem;
-      opacity: 0.7;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-style: normal;
+      font-weight: 500;
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.16em;
+      color: var(--muted);
     }
-    a {
-      color: #74b0ff;
-      text-decoration: none;
-    }
-    a:hover {
-      text-decoration: underline;
-    }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 1.25rem; margin-top: 1.75rem; }
     .btn {
-      display: inline-block;
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-      color: white;
-      padding: 0.75rem 1.5rem;
-      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      background: var(--accent);
+      color: var(--bg);
+      font-weight: 500;
+      font-size: 0.92rem;
+      padding: 0.75rem 1.4rem;
+      border-radius: 999px;
       text-decoration: none;
-      margin-top: 0.5rem;
+      transition: transform 0.2s ease, background-color 0.2s ease;
     }
-    .btn:hover {
-      opacity: 0.9;
-      text-decoration: none;
+    .btn:hover { background: #2c2a26; transform: translateY(-1px); }
+    .link {
+      color: var(--ink);
+      font-size: 0.92rem;
+      text-decoration: underline;
+      text-decoration-color: var(--border);
+      text-underline-offset: 4px;
+      transition: text-decoration-color 0.2s ease;
     }
+    .link:hover { text-decoration-color: var(--ink); }
+    a:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+    @media (prefers-reduced-motion: reduce) { .btn, .link { transition: none; } .btn:hover { transform: none; } }
   </style>
 </head>
 <body>
-  <div class="container">
-    <h1>This site has expired</h1>
-    <p>Generated sites are removed after newer creations.</p>
+  <main>
+    <p class="eyebrow">Error 404 · Site rotated out</p>
+    <h1>This site has expired.</h1>
+    <p>Generated sites rotate out as newer creations arrive.</p>
     ${storedPrompt ? `
     <div class="prompt-preview">
-      <strong>Original prompt:</strong>
-      ${escapeHtml(storedPrompt.slice(0, 200))}${storedPrompt.length > 200 ? '...' : ''}
+      <strong>Original prompt</strong>
+      ${escapeHtml(storedPrompt.slice(0, 240))}${storedPrompt.length > 240 ? '…' : ''}
     </div>
-    <a href="/?prompt=${encodedPrompt}" class="btn">Regenerate with same prompt →</a>
-    <p style="margin-top: 1.5rem;"><a href="/">Or create something new</a></p>
+    <div class="actions">
+      <a href="/?prompt=${encodedPrompt}" class="btn">Regenerate this prompt &rarr;</a>
+      <a href="/" class="link">Or build something new</a>
+    </div>
     ` : `
-    <p><a href="/">Create a new one →</a></p>
+    <div class="actions">
+      <a href="/" class="btn">Create a new site &rarr;</a>
+    </div>
     `}
-  </div>
+  </main>
 </body>
 </html>`;
 
@@ -685,6 +865,7 @@ async function handleSiteView(siteId: string, env: Env): Promise<Response> {
       'Content-Type': 'text/html; charset=utf-8',
       'Content-Security-Policy': GENERATED_SITE_CSP,
       'X-Frame-Options': 'SAMEORIGIN',
+      'Cache-Control': 'public, max-age=3600',
       ...getSecurityHeaders(),
     }
   });
@@ -730,27 +911,17 @@ async function handleScreenshotStatus(request: Request, siteId: string, env: Env
 }
 
 async function handleGallery(request: Request, env: Env): Promise<Response> {
+  const cacheHeaders = { 'Cache-Control': 'public, max-age=30, stale-while-revalidate=60' };
   try {
     const indexJson = await env.SITES.get(GALLERY_INDEX_KEY);
     if (!indexJson) {
-      return jsonResponseWithCors(request, { sites: [] }, 200, { 'Cache-Control': 'public, max-age=60' });
+      return jsonResponseWithCors(request, { sites: [] }, 200, cacheHeaders);
     }
 
     const entries: GalleryEntry[] = JSON.parse(indexJson);
-
-    // Verify sites still exist (in parallel)
-    const checks = await Promise.all(
-      entries.map(async entry => {
-        const exists = (await env.SITES.get(entry.siteId)) !== null;
-        return exists ? entry : null;
-      })
-    );
-
-    const sites = checks.filter((e): e is GalleryEntry => e !== null);
-
-    return jsonResponseWithCors(request, { sites }, 200, { 'Cache-Control': 'public, max-age=60' });
+    return jsonResponseWithCors(request, { sites: entries }, 200, cacheHeaders);
   } catch {
-    return jsonResponseWithCors(request, { sites: [] }, 200, { 'Cache-Control': 'public, max-age=60' });
+    return jsonResponseWithCors(request, { sites: [] }, 200, cacheHeaders);
   }
 }
 
@@ -759,29 +930,30 @@ async function addToGalleryIndex(env: Env, entry: GalleryEntry): Promise<void> {
     const indexJson = await env.SITES.get(GALLERY_INDEX_KEY);
     let entries: GalleryEntry[] = indexJson ? JSON.parse(indexJson) : [];
 
+    // Deduplicate identical prompts in the gallery listing only (keep prior share links alive)
+    const newKey = normalizePromptKey(entry.prompt);
+    entries = entries.filter(existing => normalizePromptKey(existing.prompt) !== newKey);
+
     // Add new entry at the beginning
     entries.unshift(entry);
 
-    // Identify entries to remove (beyond MAX_GALLERY_SIZE)
-    const entriesToRemove = entries.slice(MAX_GALLERY_SIZE);
+    // Identify entries rotated out beyond MAX_GALLERY_SIZE
+    const evictedEntries = entries.slice(MAX_GALLERY_SIZE);
 
     // Keep only the most recent entries
     entries = entries.slice(0, MAX_GALLERY_SIZE);
 
-    // Store index (with long TTL as fallback)
-    await env.SITES.put(GALLERY_INDEX_KEY, JSON.stringify(entries), {
-      expirationTtl: SITE_TTL_SECONDS
-    });
+    // Store index permanently (rolling delete manages size)
+    await env.SITES.put(GALLERY_INDEX_KEY, JSON.stringify(entries));
 
-    // Clean up old entries (KV sites, prompts, and R2 screenshots)
-    for (const old of entriesToRemove) {
+    // Clean up evicted site HTML and R2 screenshots; keep prompt:${id} for 404 regeneration recovery
+    for (const old of evictedEntries) {
       try {
         await Promise.all([
           env.SITES.delete(old.siteId),
-          env.SITES.delete(`prompt:${old.siteId}`),
           env.SCREENSHOTS?.delete(`${SCREENSHOT_PREFIX}${old.siteId}.png`),
         ]);
-        logger.info('Gallery', 'Cleaned up old entry', { siteId: old.siteId });
+        logger.info('Gallery', 'Cleaned up evicted entry', { siteId: old.siteId });
       } catch {
         // Best effort cleanup
       }
@@ -804,9 +976,7 @@ async function updateGalleryScreenshot(env: Env, siteId: string, screenshotUrl: 
       entry.siteId === siteId ? { ...entry, screenshotUrl } : entry
     );
 
-    await env.SITES.put(GALLERY_INDEX_KEY, JSON.stringify(updated), {
-      expirationTtl: SITE_TTL_SECONDS
-    });
+    await env.SITES.put(GALLERY_INDEX_KEY, JSON.stringify(updated));
     logger.info('Gallery', 'Updated screenshot URL', { siteId });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown';
@@ -815,19 +985,20 @@ async function updateGalleryScreenshot(env: Env, siteId: string, screenshotUrl: 
 }
 
 /**
- * Attempt to take a screenshot with retry logic and exponential backoff
+ * Attempt to take a screenshot directly from HTML with retry logic and exponential backoff.
+ * Passing HTML avoids Cloudflare KV propagation races (no 404 screenshots cached in R2).
  */
 async function takeScreenshotWithRetry(
   apiUrl: string,
-  targetUrl: string,
+  html: string,
   apiToken: string,
   maxRetries = 3
 ): Promise<ArrayBuffer | null> {
-  const baseDelayMs = 1000; // 1 second base delay
+  const baseDelayMs = 1000;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      logger.info('Screenshot', `Attempt ${attempt}/${maxRetries}`, { url: targetUrl });
+      logger.info('Screenshot', `Attempt ${attempt}/${maxRetries}`, { htmlBytes: html.length });
 
       const response = await fetch(apiUrl, {
         method: 'POST',
@@ -836,19 +1007,18 @@ async function takeScreenshotWithRetry(
           'Authorization': `Bearer ${apiToken}`,
         },
         body: JSON.stringify({
-          url: targetUrl,
-          viewport: { width: 720, height: 450 }, // Optimized for gallery display (360x225 @ 2x)
+          html,
+          viewport: { width: 720, height: 450 },
           screenshotOptions: { fullPage: false },
           gotoOptions: {
-            waitUntil: 'networkidle0', // Wait until no network connections for 500ms
+            waitUntil: 'networkidle0',
           },
-          waitForTimeout: 300, // Additional .3s wait for animations/renders to settle
+          waitForTimeout: 300,
         }),
       });
 
       if (response.ok) {
-        const imageBuffer = await response.arrayBuffer();
-        return imageBuffer;
+        return await response.arrayBuffer();
       }
 
       const errorText = await safeResponseText(response);
@@ -857,7 +1027,6 @@ async function takeScreenshotWithRetry(
         error: errorText.slice(0, 200)
       });
 
-      // Don't retry on client errors (4xx), only on server errors (5xx)
       if (response.status < 500) {
         logger.error('Screenshot', 'Non-retryable error', { status: response.status });
         return null;
@@ -867,7 +1036,6 @@ async function takeScreenshotWithRetry(
       logger.warn('Screenshot', `Attempt ${attempt} threw error`, { error: message });
     }
 
-    // Exponential backoff: 1s, 2s, 4s
     if (attempt < maxRetries) {
       const delay = baseDelayMs * Math.pow(2, attempt - 1);
       logger.info('Screenshot', `Retrying in ${delay}ms`);
@@ -883,12 +1051,12 @@ async function generateScreenshotAndStore(params: {
   env: Env;
   siteId: string;
   origin: string;
+  html?: string;
 }): Promise<void> {
-  const { env, siteId, origin } = params;
+  const { env, siteId, origin, html } = params;
 
-  // Skip screenshot generation in dev mode (Browser Rendering can't access localhost)
   if (origin.includes('localhost') || origin.includes('127.0.0.1')) {
-    logger.info('Screenshot', 'Skipping - localhost not accessible by Browser Rendering API');
+    logger.info('Screenshot', 'Skipping - localhost dev mode');
     return;
   }
 
@@ -897,20 +1065,14 @@ async function generateScreenshotAndStore(params: {
     return;
   }
 
-  // Small delay to ensure KV write has propagated
-  await new Promise(resolve => setTimeout(resolve, SCREENSHOT_PROPAGATION_DELAY_MS));
-
-  // Verify site exists before taking screenshot
-  const siteHtml = await env.SITES.get(siteId);
+  const siteHtml = html || (await env.SITES.get(siteId));
   if (!siteHtml) {
-    logger.error('Screenshot', 'Site not found in KV, skipping screenshot', { siteId });
+    logger.error('Screenshot', 'Site HTML unavailable, skipping screenshot', { siteId });
     return;
   }
 
   const apiUrl = `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/browser-rendering/screenshot`;
-  const url = `${origin}/site/${siteId}`;
-
-  const imageBuffer = await takeScreenshotWithRetry(apiUrl, url, env.CLOUDFLARE_API_TOKEN);
+  const imageBuffer = await takeScreenshotWithRetry(apiUrl, siteHtml, env.CLOUDFLARE_API_TOKEN);
 
   if (!imageBuffer) {
     logger.error('Screenshot', 'Failed to capture screenshot after retries', { siteId });
@@ -918,6 +1080,14 @@ async function generateScreenshotAndStore(params: {
   }
 
   try {
+    // Only store if site is still in the gallery index
+    const indexJson = await env.SITES.get(GALLERY_INDEX_KEY);
+    const entries: GalleryEntry[] = indexJson ? JSON.parse(indexJson) : [];
+    if (!entries.some(e => e.siteId === siteId)) {
+      logger.info('Screenshot', 'Site no longer in gallery index, skipping R2 write', { siteId });
+      return;
+    }
+
     const screenshotKey = `${SCREENSHOT_PREFIX}${siteId}.png`;
     logger.info('Screenshot', 'Storing screenshot', { siteId, size: imageBuffer.byteLength });
     await env.SCREENSHOTS.put(screenshotKey, imageBuffer, {
@@ -935,146 +1105,10 @@ function generateSiteId(): string {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 8);
 }
 
-/**
- * Sanitize HTML to prevent XSS attacks
- * Removes dangerous patterns while preserving safe inline scripts/styles
- */
-function sanitizeHtml(html: string): string {
-  let sanitized = html;
-
-  // Remove dangerous event handlers (onclick, onerror, onload, etc.)
-  sanitized = sanitized.replace(/\s+on\w+\s*=\s*["'][^"']*["']/gi, '');
-  sanitized = sanitized.replace(/\s+on\w+\s*=\s*[^\s>]+/gi, '');
-
-  // Remove javascript: URLs
-  sanitized = sanitized.replace(/href\s*=\s*["']javascript:[^"']*["']/gi, 'href="#"');
-  sanitized = sanitized.replace(/src\s*=\s*["']javascript:[^"']*["']/gi, '');
-
-  // Remove data: URLs in src attributes (potential XSS vector, except for images)
-  sanitized = sanitized.replace(/src\s*=\s*["']data:(?!image\/)[^"']*["']/gi, '');
-
-  // Remove external scripts (keep inline scripts only)
-  sanitized = sanitized.replace(/<script[^>]+src\s*=\s*["'][^"']+["'][^>]*>[\s\S]*?<\/script>/gi, '');
-
-  // Remove iframes
-  sanitized = sanitized.replace(/<iframe[^>]*>[\s\S]*?<\/iframe>/gi, '');
-
-  // Remove object/embed tags
-  sanitized = sanitized.replace(/<object[^>]*>[\s\S]*?<\/object>/gi, '');
-  sanitized = sanitized.replace(/<embed[^>]*>/gi, '');
-
-  // Remove base tags (could redirect relative URLs)
-  sanitized = sanitized.replace(/<base[^>]*>/gi, '');
-
-  // Remove meta refresh
-  sanitized = sanitized.replace(/<meta[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '');
-
-  return sanitized;
-}
-
-function normalizeHtml(html: string): string {
-  // First sanitize, then normalize
-  const sanitized = sanitizeHtml(html);
-  const hasDoc = /<!doctype html>/i.test(sanitized);
-  if (hasDoc) return sanitized;
-
-  return `<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Generated Site</title>\n</head>\n<body>\n${sanitized}\n</body>\n</html>`;
-}
-
-/**
- * Escape HTML special characters to prevent XSS in dynamic content
- */
-function escapeHtml(text: string): string {
-  const htmlEscapes: Record<string, string> = {
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  };
-  return text.replace(/[&<>"']/g, char => htmlEscapes[char] || char);
-}
-
 async function safeResponseText(response: Response): Promise<string> {
   try {
     return await response.text();
   } catch {
     return 'Unknown error';
   }
-}
-
-interface CerebrasOptions {
-  model: string;
-  maxTokens: number;
-  temperature?: number;
-  topP?: number;
-}
-
-async function callCerebras(
-  env: Env,
-  messages: Array<{ role: string; content: string }>,
-  options: CerebrasOptions
-): Promise<string> {
-  if (!env.CEREBRAS_API_KEY) {
-    throw new Error('Cerebras API key not configured');
-  }
-
-  const { model, maxTokens, temperature = 1, topP = 0.95 } = options;
-  const apiUrl = 'https://api.cerebras.ai/v1/chat/completions';
-
-  logger.debug('Cerebras', 'Starting API call', { model, maxTokens });
-
-  const response = await fetch(apiUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${env.CEREBRAS_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      max_tokens: maxTokens,
-      temperature,
-      top_p: topP,
-    }),
-  });
-
-  logger.debug('Cerebras', 'Response status', { status: response.status, statusText: response.statusText });
-
-  if (!response.ok) {
-    const errorText = await safeResponseText(response);
-    logger.error('Cerebras', 'API Error', {
-      status: response.status,
-      statusText: response.statusText,
-      body: errorText.slice(0, 500),
-    });
-    throw new Error(`Cerebras API error ${response.status}: ${errorText}`);
-  }
-
-  const data = await response.json() as {
-    choices?: Array<{ message?: { content?: string } }>;
-    error?: { message?: string; type?: string };
-  };
-
-  if (data.error) {
-    logger.error('Cerebras', 'Error in response body', { error: data.error });
-    throw new Error(`Cerebras error: ${data.error.message || JSON.stringify(data.error)}`);
-  }
-
-  const content = data.choices?.[0]?.message?.content || '';
-  logger.debug('Cerebras', 'Response received', { contentLength: content.length });
-
-  return content;
-}
-
-function parseHtmlResponse(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = JSON.parse(trimmed) as { html?: string };
-    if (parsed?.html) return parsed.html;
-  } catch {
-    // fall through
-  }
-  return trimmed;
 }

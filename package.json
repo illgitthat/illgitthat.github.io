@@ -5,13 +5,14 @@
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit && wrangler deploy --dry-run",
+    "test": "node --test tests/*.test.ts",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261024.1",
+    "@cloudflare/workers-types": "^5.20261201.1",
     "typescript": "^7.0.2",
-    "wrangler": "^4.152.0"
+    "wrangler": "^4.170.0"
   },
   "overrides": {
     "undici": "^7.30.1"
