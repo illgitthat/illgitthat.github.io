@@ -1,7 +1,7 @@
 {
     "name": "gentest",
     "main": "src/index.ts",
-    "compatibility_date": "2026-10-21",
+    "compatibility_date": "2026-12-02",
     "workers_dev": true,
     "observability": {
         "logs": {
@@ -24,7 +24,9 @@
     },
     "vars": {
         "ENVIRONMENT": "production",
-        "CLOUDFLARE_ACCOUNT_ID": "5ce0d3512f15df9319e5de046f66cdf0"
+        "CLOUDFLARE_ACCOUNT_ID": "5ce0d3512f15df9319e5de046f66cdf0",
+        "AZURE_FOUNDRY_ENDPOINT": "https://ab-foundry-aigateway.azure-api.net/abloom-eu2-foundry-resource",
+        "DECISION_MODEL": "Decision-1.1"
     },
     "r2_buckets": [
         {
